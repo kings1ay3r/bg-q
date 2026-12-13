@@ -148,11 +148,15 @@ class PatchyInternetQImpl {
         finally {
             releaseLock();
         }
+        // A failing handler, sync or async, must not stop the queue or surface as an unhandled rejection.
         try {
-            (_a = this.onDeadLetter) === null || _a === void 0 ? void 0 : _a.call(this, dead, failure);
+            const result = (_a = this.onDeadLetter) === null || _a === void 0 ? void 0 : _a.call(this, dead, failure);
+            if (result && typeof result.then === 'function') {
+                result.then(undefined, () => { });
+            }
         }
         catch (_b) {
-            // A failing handler must not stop the queue.
+            // ignored, as above
         }
     }
     get size() {
@@ -240,11 +244,27 @@ class PatchyInternetQImpl {
         catch (err) {
             const decision = this.errorProcessor(err, action);
             const retry = typeof decision === 'boolean' ? decision : decision.retry;
-            if (retry)
+            if (retry) {
+                // Stopping keeps a failed head in place for the next listen(). If the queue was cleared while this
+                // action ran, it is no longer queued: drop it and let the listener carry on with what came after.
+                if (await this.clearedSince(generation))
+                    return;
                 throw err;
+            }
             const reason = typeof decision === 'boolean' ? undefined : decision.reason;
             const message = err instanceof Error ? err.message : String(err);
             await this.enqueueDLQ(action, Object.assign(Object.assign({}, (reason === undefined ? {} : { reason })), { message, at: Date.now() }), generation);
+        }
+    }
+    /** Whether clearQueue() committed since `generation` was read. Read under the mutex: clearQueue() holds it until
+     *  it has saved or rolled back, so a clear that fails and restores the generation is not mistaken for one. */
+    async clearedSince(generation) {
+        const releaseLock = await this.mutex.acquire();
+        try {
+            return generation !== this.generation;
+        }
+        finally {
+            releaseLock();
         }
     }
     async initialize() {

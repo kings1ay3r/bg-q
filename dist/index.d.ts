@@ -23,8 +23,9 @@ export type ErrorDecision = boolean | {
     reason?: unknown;
 };
 export type ErrorProcessor = (err: Error, action: Action) => ErrorDecision;
-/** Called after an action has been moved to the DLQ and the DLQ saved. Errors it throws are ignored. */
-export type DeadLetterHandler = (action: Action, failure: Failure) => void;
+/** Called after an action has been moved to the DLQ and the DLQ saved. Errors it throws, and rejections of a
+ *  promise it returns, are ignored. */
+export type DeadLetterHandler = (action: Action, failure: Failure) => void | Promise<void>;
 export type Persistence = {
     saveQueue: (actions: Action[]) => Promise<void>;
     saveDLQueue: (actions: Action[]) => Promise<void>;
@@ -87,6 +88,9 @@ export declare class PatchyInternetQImpl {
      *                   processing continues with the next action.
      */
     private process;
+    /** Whether clearQueue() committed since `generation` was read. Read under the mutex: clearQueue() holds it until
+     *  it has saved or rolled back, so a clear that fails and restores the generation is not mistaken for one. */
+    private clearedSince;
     private initialize;
     private run;
 }

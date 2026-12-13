@@ -24,8 +24,9 @@ export type Action = {
  */
 export type ErrorDecision = boolean | { retry: boolean; reason?: unknown };
 export type ErrorProcessor = (err: Error, action: Action) => ErrorDecision;
-/** Called after an action has been moved to the DLQ and the DLQ saved. Errors it throws are ignored. */
-export type DeadLetterHandler = (action: Action, failure: Failure) => void;
+/** Called after an action has been moved to the DLQ and the DLQ saved. Errors it throws, and rejections of a
+ *  promise it returns, are ignored. */
+export type DeadLetterHandler = (action: Action, failure: Failure) => void | Promise<void>;
 
 export type Persistence = {
 	saveQueue: (actions: Action[]) => Promise<void>;
@@ -209,10 +210,14 @@ export class PatchyInternetQImpl {
 		} finally {
 			releaseLock();
 		}
+		// A failing handler, sync or async, must not stop the queue or surface as an unhandled rejection.
 		try {
-			this.onDeadLetter?.(dead, failure);
+			const result = this.onDeadLetter?.(dead, failure);
+			if (result && typeof (result as Promise<void>).then === 'function') {
+				(result as Promise<void>).then(undefined, () => {});
+			}
 		} catch {
-			// A failing handler must not stop the queue.
+			// ignored, as above
 		}
 	}
 
@@ -304,10 +309,26 @@ export class PatchyInternetQImpl {
 		} catch (err) {
 			const decision = this.errorProcessor(err as Error, action);
 			const retry = typeof decision === 'boolean' ? decision : decision.retry;
-			if (retry) throw err;
+			if (retry) {
+				// Stopping keeps a failed head in place for the next listen(). If the queue was cleared while this
+				// action ran, it is no longer queued: drop it and let the listener carry on with what came after.
+				if (await this.clearedSince(generation)) return;
+				throw err;
+			}
 			const reason = typeof decision === 'boolean' ? undefined : decision.reason;
 			const message = err instanceof Error ? err.message : String(err);
 			await this.enqueueDLQ(action, {...(reason === undefined ? {} : {reason}), message, at: Date.now()}, generation);
+		}
+	}
+
+	/** Whether clearQueue() committed since `generation` was read. Read under the mutex: clearQueue() holds it until
+	 *  it has saved or rolled back, so a clear that fails and restores the generation is not mistaken for one. */
+	private async clearedSince(generation: number): Promise<boolean> {
+		const releaseLock = await this.mutex.acquire();
+		try {
+			return generation !== this.generation;
+		} finally {
+			releaseLock();
 		}
 	}
 

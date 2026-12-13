@@ -1,4 +1,4 @@
-import {Action, defaultPersistence, getQueue, init, PatchyInternetQImpl, Persistence, resetQueue,} from '../index';
+import {Action, defaultPersistence, Failure, getQueue, init, PatchyInternetQImpl, Persistence, resetQueue,} from '../index';
 
 // Helper: create a mock persistence layer that stores in-memory
 function createMockPersistence(): Persistence & {
@@ -423,21 +423,48 @@ describe('PatchyInternetQImpl', () => {
 
 		it('should call onDeadLetter after the DLQ is saved', async () => {
 			const persistence = createMockPersistence();
-			const seen: Array<{saved: number; reason: unknown}> = [];
+			const seen: Array<{saved: number; action: Action; failure: Failure}> = [];
 			const queue = init({
 				hooksRegistry: {SEND: async () => { throw new Error('refused'); }},
 				persistence,
 				errorProcessor: () => ({retry: false, reason: 'FORBIDDEN'}),
-				onDeadLetter: (action, failure) => {
-					seen.push({saved: persistence.dlQueueStore.length, reason: failure.reason});
-					expect(action.failure).toBe(failure);
-				},
+				// Only record here: the queue catches what the handler throws, so an expect() inside would be swallowed.
+				onDeadLetter: (action, failure) => { seen.push({saved: persistence.dlQueueStore.length, action, failure}); },
 			});
 
 			await queue.enqueue({type: 'SEND', payload: {}});
 			await tick();
 
-			expect(seen).toEqual([{saved: 1, reason: 'FORBIDDEN'}]);
+			expect(seen).toHaveLength(1);
+			expect(seen[0].saved).toBe(1);
+			expect(seen[0].failure.reason).toBe('FORBIDDEN');
+			expect(seen[0].action.failure).toBe(seen[0].failure);
+		});
+
+		it('should ignore a rejected promise from an async onDeadLetter', async () => {
+			const unhandled = jest.fn();
+			process.on('unhandledRejection', unhandled);
+			try {
+				const processed: string[] = [];
+				const queue = init({
+					hooksRegistry: {
+						FAIL: async () => { throw new Error('refused'); },
+						OK: async (p: any) => { processed.push(p.name); },
+					},
+					persistence: createMockPersistence(),
+					errorProcessor: () => false,
+					onDeadLetter: async () => { throw new Error('async handler broke'); },
+				});
+
+				await queue.enqueue({type: 'FAIL', payload: {}});
+				await queue.enqueue({type: 'OK', payload: {name: 'after'}});
+				await tick();
+
+				expect(processed).toEqual(['after']);
+				expect(unhandled).not.toHaveBeenCalled();
+			} finally {
+				process.off('unhandledRejection', unhandled);
+			}
 		});
 
 		it('should report a missing hook as NO_HOOK', async () => {
@@ -517,6 +544,55 @@ describe('PatchyInternetQImpl', () => {
 
 			expect(processed).toEqual(['new']);
 			expect(queue.size).toBe(0);
+		});
+
+		it('should carry on with newer actions when a cleared action fails with a retry decision', async () => {
+			let fail!: (e: Error) => void;
+			const processed: string[] = [];
+			const queue = init({
+				hooksRegistry: {
+					SLOW: () => new Promise<void>((_, rej) => { fail = rej; }),
+					OK: async (p: any) => { processed.push(p.name); },
+				},
+				persistence: createMockPersistence(),
+				errorProcessor: () => true, // transient
+			});
+
+			await queue.enqueue({type: 'SLOW', payload: {}});
+			await tick(); // SLOW is running
+			await queue.clearQueue();
+			await queue.enqueue({type: 'OK', payload: {name: 'new'}});
+
+			fail(new Error('offline'));
+			await tick();
+
+			// No listen() call needed: the cleared action was dropped and the listener moved on.
+			expect(processed).toEqual(['new']);
+			expect(queue.size).toBe(0);
+		});
+
+		it('should keep a retryable action at the head when the clear failed and rolled back', async () => {
+			let fail!: (e: Error) => void;
+			const persistence = createMockPersistence();
+			const queue = init({
+				hooksRegistry: {SLOW: () => new Promise<void>((_, rej) => { fail = rej; })},
+				persistence,
+				errorProcessor: () => true,
+			});
+
+			await queue.enqueue({type: 'SLOW', payload: {n: 1}});
+			await tick();
+			const save = persistence.saveQueue;
+			persistence.saveQueue = jest.fn(async () => { throw new Error('disk full'); }) as any;
+			await expect(queue.clearQueue()).rejects.toThrow('disk full');
+			persistence.saveQueue = save;
+
+			fail(new Error('offline'));
+			await tick();
+
+			expect(queue.size).toBe(1);
+			expect(queue.peek[0].payload).toEqual({n: 1});
+			expect(queue.listening).toBe(false);
 		});
 
 		it('should not dead-letter an action that fails after a clear', async () => {
