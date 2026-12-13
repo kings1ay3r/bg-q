@@ -1,6 +1,6 @@
 {
   "name": "qbg",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "A versatile JavaScript/TypeScript library for managing server actions in sequence, especially when actions are interdependent. A flexible tool for complex workflows where actions depend on responses from prior actions.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
