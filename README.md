@@ -186,6 +186,12 @@ await queue.enqueue(action);
      return false; // Move to dead-letter queue or discard
    };
 
+   // Or return a decision with a reason. The reason is saved on the dead action as `failure.reason`.
+   const errorProcessorWithReason = (error, action) => {
+     if (error.status >= 500 || !error.status) return { retry: true };
+     return { retry: false, reason: error.code }; // e.g. 'FORBIDDEN'
+   };
+
    // Initialize with error handling logic
    const queue = await init({
      hooksRegistry,
@@ -217,11 +223,34 @@ await queue.enqueue(action);
    ```
 
 7. Dead-Letter Queue (DLQ)
-   If an action fails multiple times (depending on your error-handling logic), it will be moved to the dead-letter
-   queue (DLQ). You can access the DLQ and take appropriate actions (e.g., logging, manual retries, etc.).
+   When `errorProcessor` decides an error is permanent, the action is moved to the dead-letter queue (DLQ). Each dead
+   action carries a `failure` record: `{ reason?, message, at }`. `reason` is what your `errorProcessor` returned
+   (or `"NO_HOOK"` when no hook is registered for the action's type), `message` is the error's message and `at` is
+   when it was moved. The record is saved with the action, so it survives restarts.
+
+   Pass `onDeadLetter` to hear about each dead action as it happens, for example to tell the user. It is called after
+   the DLQ has been saved; errors it throws are ignored.
 
    ```ts
-     console.log('Failed actions in DLQ:', queue.peekDLQ)
+   const queue = init({
+     hooksRegistry,
+     persistence,
+     errorProcessor: errorProcessorWithReason,
+     onDeadLetter: (action, failure) => showNotice(action.type, failure.reason),
+   });
+
+   // Later (e.g. on app start), handle anything that died while nobody was looking, then drop it:
+   const dead = await queue.clearDLQueue();
+   dead.forEach((a) => showNotice(a.type, a.failure?.reason));
+   ```
+
+8. Clearing the Queue
+   `clearQueue()` empties the main queue and returns what was in it, for example when a user signs out. An action
+   that is running at that moment finishes, but is neither removed from the new queue nor moved to the DLQ afterwards.
+
+   ```ts
+   await queue.clearQueue();
+   await queue.clearDLQueue();
    ```
 
 ## AI Agent Integration Guide
@@ -262,8 +291,11 @@ Initializes the `PatchyInternetQImpl` instance (the main queue object).
         - `transformerRegistry` (`Record<string, (payload: any) => any>`, optional): Map of action types to their
           transformation functions.
         - `persistence` (`Persistence`): An instance of the `Persistence` interface.
-        - `errorProcessor` (`(err: any, action: Action) => boolean`, optional): A function to decide if a failed action
-          should be retried (`return true`) or moved to the Dead-Letter Queue (`return false`).
+        - `errorProcessor` (`(err: Error, action: Action) => boolean | { retry: boolean; reason?: unknown }`, optional):
+          decides if a failed action should be retried (`true` / `{ retry: true }`) or moved to the Dead-Letter Queue
+          (`false` / `{ retry: false, reason }`).
+        - `onDeadLetter` (`(action: Action, failure: Failure) => void`, optional): called after an action has been
+          moved to the DLQ.
 
 - **Returns:**
     - `Promise<PatchyInternetQImpl>`: A promise that resolves to the initialized queue instance.
@@ -280,6 +312,11 @@ Retrieves the singleton instance of the `PatchyInternetQImpl`.
 
 - Adds an action to the queue and saves the queue to persistence.
 - **`action`**: `{ type: string; payload: any }`
+
+### `clearQueue(): Promise<Action[]>`
+
+- Empties the main queue and returns its previous items. An action running at that moment is not dequeued or
+  dead-lettered when it finishes.
 
 ### `clearDLQueue(): Promise<Action[]>`
 

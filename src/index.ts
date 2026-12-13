@@ -1,9 +1,31 @@
 import {Mutex} from "async-mutex";
 
+/** Why an action was moved to the dead-letter queue. Set by the queue; saved with the action. */
+export type Failure = {
+	/** What `errorProcessor` returned as `reason` (for example an error code). `"NO_HOOK"` when no hook is registered for the action's type. */
+	reason?: unknown;
+	/** The error's message. */
+	message: string;
+	/** When the action was moved to the DLQ (ms since epoch). */
+	at: number;
+};
+
 export type Action = {
 	type: string;
 	payload: object;
+	/** Present only on actions in the dead-letter queue. */
+	failure?: Failure;
 };
+
+/**
+ * What `errorProcessor` decides for a failed action.
+ * - `true` / `{ retry: true }`: transient. The action stays at the head and the queue stops until the next `listen()`.
+ * - `false` / `{ retry: false, reason }`: permanent. The action moves to the DLQ, with `reason` saved in its `failure`.
+ */
+export type ErrorDecision = boolean | { retry: boolean; reason?: unknown };
+export type ErrorProcessor = (err: Error, action: Action) => ErrorDecision;
+/** Called after an action has been moved to the DLQ and the DLQ saved. Errors it throws are ignored. */
+export type DeadLetterHandler = (action: Action, failure: Failure) => void;
 
 export type Persistence = {
 	saveQueue: (actions: Action[]) => Promise<void>;
@@ -74,7 +96,10 @@ export class PatchyInternetQImpl {
 	private readonly hooksRegistry: Record<string, (payload: object) => Promise<void>>;
 	private readonly transformerRegistry: Record<string, (payload: object) => any>;
 	private persistence: Persistence;
-	private readonly errorProcessor: (err: Error, action: Action) => boolean;
+	private readonly errorProcessor: ErrorProcessor;
+	private readonly onDeadLetter?: DeadLetterHandler;
+	/** Bumped by clearQueue(), so an action that was running when the queue was cleared is not dequeued or dead-lettered afterwards. */
+	private generation = 0;
 	private readonly readyPromise: Promise<void>;
 	private resolveReady!: () => void;
 	private rejectReady!: (err: Error) => void;
@@ -84,7 +109,8 @@ export class PatchyInternetQImpl {
 		hooksRegistry: Record<string, (payload: any) => Promise<void>>,
 		transformerRegistry: Record<string, (payload: any) => any>,
 		persistence: Persistence,
-		errorProcessor: (err: Error, action: Action) => boolean
+		errorProcessor: ErrorProcessor,
+		onDeadLetter?: DeadLetterHandler
 	) {
 		this.queue = new Queue([]);
 		this.dlQueue = new Queue([]);
@@ -92,6 +118,7 @@ export class PatchyInternetQImpl {
 		this.transformerRegistry = transformerRegistry;
 		this.persistence = persistence;
 		this.errorProcessor = errorProcessor;
+		this.onDeadLetter = onDeadLetter;
 
 		// Create the promise and capture both resolver and rejector
 		this.readyPromise = new Promise<void>((resolve, reject) => {
@@ -159,9 +186,11 @@ export class PatchyInternetQImpl {
 		}
 	};
 
-	private async dequeue(): Promise<void> {
+	private async dequeue(action: Action, generation: number): Promise<void> {
 		const releaseLock = await this.mutex.acquire();
 		try {
+			// The queue was cleared (or changed) while this action ran: don't remove whatever is at the head now.
+			if (generation !== this.generation || this.queue.head !== action) return;
 			this.queue.dequeue();
 			await this.persistence.saveQueue(this.queue.items);
 		} finally {
@@ -169,13 +198,21 @@ export class PatchyInternetQImpl {
 		}
 	}
 
-	private async enqueueDLQ(action: Action): Promise<void> {
+	private async enqueueDLQ(action: Action, failure: Failure, generation: number): Promise<void> {
+		const dead: Action = {...action, failure};
 		const releaseLock = await this.mutex.acquire();
 		try {
-			this.dlQueue.enqueue(action);
+			// Cleared while running (e.g. the user signed out): the action is gone, so don't keep it as dead either.
+			if (generation !== this.generation) return;
+			this.dlQueue.enqueue(dead);
 			await this.persistence.saveDLQueue(this.dlQueue.items);
 		} finally {
 			releaseLock();
+		}
+		try {
+			this.onDeadLetter?.(dead, failure);
+		} catch {
+			// A failing handler must not stop the queue.
 		}
 	}
 
@@ -207,6 +244,27 @@ export class PatchyInternetQImpl {
 		return this.isListening;
 	}
 
+	/**
+	 * Empties the main queue and returns what was in it (for example on sign-out).
+	 * An action running at that moment finishes, but is neither dequeued nor moved to the DLQ afterwards.
+	 */
+	public async clearQueue(): Promise<Action[]> {
+		const releaseLock = await this.mutex.acquire();
+		const items = this.queue.toArray();
+		try {
+			this.queue = new Queue([]);
+			this.generation++;
+			await this.persistence.saveQueue([]);
+			return items;
+		} catch (err) {
+			this.queue = new Queue(items);
+			this.generation--;
+			throw err;
+		} finally {
+			releaseLock();
+		}
+	}
+
 	public async clearDLQueue(): Promise<Action[]> {
 		const releaseLock = await this.mutex.acquire();
 		const items = this.dlQueue.toArray();
@@ -226,28 +284,30 @@ export class PatchyInternetQImpl {
 	 * Processes a single action by looking up its hook and applying any transformer.
 	 *
 	 * Error handling semantics (via errorProcessor):
-	 * - Return `true`:  The error is transient/retryable. The error is re-thrown,
+	 * - `true` / `{ retry: true }`: The error is transient/retryable. The error is re-thrown,
 	 *                   which stops the listener. The action stays at the head of the
 	 *                   queue and will be retried on the next listen() call.
-	 * - Return `false`: The error is permanent. The action is moved to the DLQ
-	 *                   and processing continues with the next action.
+	 * - `false` / `{ retry: false, reason }`: The error is permanent. The action is moved to
+	 *                   the DLQ with a `failure` record, `onDeadLetter` is called, and
+	 *                   processing continues with the next action.
 	 */
-	private async process(action: Action): Promise<void> {
+	private async process(action: Action, generation: number): Promise<void> {
 		const {type, payload} = action;
 		const hook = this.hooksRegistry[type];
 		if (!hook) {
-			await this.enqueueDLQ(action);
+			await this.enqueueDLQ(action, {reason: 'NO_HOOK', message: `No hook registered for action type "${type}"`, at: Date.now()}, generation);
 			return;
 		}
 		try {
 			const transformedPayload = this.transformerRegistry[type]?.(payload) ?? payload;
 			await hook(transformedPayload);
 		} catch (err) {
-			if (!this.errorProcessor(err as Error, action)) {
-				await this.enqueueDLQ(action);
-			} else {
-				throw err;
-			}
+			const decision = this.errorProcessor(err as Error, action);
+			const retry = typeof decision === 'boolean' ? decision : decision.retry;
+			if (retry) throw err;
+			const reason = typeof decision === 'boolean' ? undefined : decision.reason;
+			const message = err instanceof Error ? err.message : String(err);
+			await this.enqueueDLQ(action, {...(reason === undefined ? {} : {reason}), message, at: Date.now()}, generation);
 		}
 	}
 
@@ -279,9 +339,10 @@ export class PatchyInternetQImpl {
 		if (this.queueStatus === __PROCESSING__) return;
 		this.queueStatus = __PROCESSING__;
 
+		const generation = this.generation;
 		try {
-			await this.process(action);
-			await this.dequeue();
+			await this.process(action, generation);
+			await this.dequeue(action, generation);
 		} finally {
 			this.queueStatus = __IDLE__;
 		}
@@ -295,7 +356,9 @@ export interface InitProps {
 	hooksRegistry: Record<string, (payload: any) => Promise<void>>;
 	transformerRegistry?: Record<string, (payload: any) => any>;
 	persistence?: Persistence;
-	errorProcessor?: (err: Error, action: Action) => boolean;
+	errorProcessor?: ErrorProcessor;
+	/** Called after an action has been moved to the DLQ (for example to tell the user). */
+	onDeadLetter?: DeadLetterHandler;
 }
 
 export const init = (
@@ -304,6 +367,7 @@ export const init = (
 		transformerRegistry,
 		persistence,
 		errorProcessor,
+		onDeadLetter,
 	}: InitProps
 ): PatchyInternetQImpl => {
 	if (queueInstance) return queueInstance;
@@ -312,7 +376,8 @@ export const init = (
 		hooksRegistry,
 		transformerRegistry ?? {},
 		persistence ?? defaultPersistence,
-		errorProcessor ?? defaultErrorProcessor
+		errorProcessor ?? defaultErrorProcessor,
+		onDeadLetter
 	);
 
 	return queueInstance;

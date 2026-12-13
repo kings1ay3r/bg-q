@@ -370,4 +370,174 @@ describe('PatchyInternetQImpl', () => {
 			// but this verifies the public flow works after a "fill and empty" cycle.
 		});
 	});
+
+	describe('failure reasons and onDeadLetter', () => {
+		const tick = () => new Promise((r) => setTimeout(r, 50));
+
+		it('should save the reason returned by errorProcessor on the dead action', async () => {
+			const persistence = createMockPersistence();
+			const queue = init({
+				hooksRegistry: {SEND: async () => { throw new Error('links not allowed'); }},
+				persistence,
+				errorProcessor: () => ({retry: false, reason: 'chat.noLinks'}),
+			});
+
+			await queue.enqueue({type: 'SEND', payload: {body: 'x'}});
+			await tick();
+
+			expect(queue.size).toBe(0);
+			const [dead] = queue.peekDLQ;
+			expect(dead.payload).toEqual({body: 'x'});
+			expect(dead.failure).toMatchObject({reason: 'chat.noLinks', message: 'links not allowed'});
+			expect(typeof dead.failure!.at).toBe('number');
+			// The failure is saved with the action, so it survives a restart.
+			expect(persistence.dlQueueStore[0].failure).toMatchObject({reason: 'chat.noLinks'});
+		});
+
+		it('should keep the action at the head when errorProcessor returns { retry: true }', async () => {
+			const queue = init({
+				hooksRegistry: {SEND: async () => { throw new Error('offline'); }},
+				persistence: createMockPersistence(),
+				errorProcessor: () => ({retry: true}),
+			});
+
+			await queue.enqueue({type: 'SEND', payload: {}});
+			await tick();
+
+			expect(queue.size).toBe(1);
+			expect(queue.dlQueueSize).toBe(0);
+		});
+
+		it('should record a failure without a reason when errorProcessor returns false', async () => {
+			const queue = init({
+				hooksRegistry: {SEND: async () => { throw new Error('nope'); }},
+				persistence: createMockPersistence(),
+				errorProcessor: () => false,
+			});
+
+			await queue.enqueue({type: 'SEND', payload: {}});
+			await tick();
+
+			expect(queue.peekDLQ[0].failure).toEqual({message: 'nope', at: expect.any(Number)});
+		});
+
+		it('should call onDeadLetter after the DLQ is saved', async () => {
+			const persistence = createMockPersistence();
+			const seen: Array<{saved: number; reason: unknown}> = [];
+			const queue = init({
+				hooksRegistry: {SEND: async () => { throw new Error('refused'); }},
+				persistence,
+				errorProcessor: () => ({retry: false, reason: 'FORBIDDEN'}),
+				onDeadLetter: (action, failure) => {
+					seen.push({saved: persistence.dlQueueStore.length, reason: failure.reason});
+					expect(action.failure).toBe(failure);
+				},
+			});
+
+			await queue.enqueue({type: 'SEND', payload: {}});
+			await tick();
+
+			expect(seen).toEqual([{saved: 1, reason: 'FORBIDDEN'}]);
+		});
+
+		it('should report a missing hook as NO_HOOK', async () => {
+			const onDeadLetter = jest.fn();
+			const queue = init({hooksRegistry: {}, persistence: createMockPersistence(), onDeadLetter});
+
+			await queue.enqueue({type: 'UNKNOWN', payload: {}});
+			await tick();
+
+			expect(queue.peekDLQ[0].failure!.reason).toBe('NO_HOOK');
+			expect(onDeadLetter).toHaveBeenCalledTimes(1);
+		});
+
+		it('should keep processing when onDeadLetter throws', async () => {
+			const processed: string[] = [];
+			const queue = init({
+				hooksRegistry: {
+					FAIL: async () => { throw new Error('refused'); },
+					OK: async (p: any) => { processed.push(p.name); },
+				},
+				persistence: createMockPersistence(),
+				errorProcessor: () => false,
+				onDeadLetter: () => { throw new Error('handler broke'); },
+			});
+
+			await queue.enqueue({type: 'FAIL', payload: {}});
+			await queue.enqueue({type: 'OK', payload: {name: 'after'}});
+			await tick();
+
+			expect(queue.dlQueueSize).toBe(1);
+			expect(processed).toEqual(['after']);
+		});
+	});
+
+	describe('clearQueue', () => {
+		const tick = () => new Promise((r) => setTimeout(r, 50));
+
+		it('should empty the queue, save it and return what was in it', async () => {
+			const persistence = createMockPersistence();
+			const queue = init({
+				hooksRegistry: {WAIT: async () => { throw new Error('offline'); }},
+				persistence,
+				errorProcessor: () => true,
+			});
+
+			await queue.enqueue({type: 'WAIT', payload: {n: 1}});
+			await queue.enqueue({type: 'WAIT', payload: {n: 2}});
+			await tick();
+			expect(queue.size).toBe(2);
+
+			const cleared = await queue.clearQueue();
+
+			expect(cleared.map((a) => a.payload)).toEqual([{n: 1}, {n: 2}]);
+			expect(queue.size).toBe(0);
+			expect(persistence.queueStore).toEqual([]);
+		});
+
+		it('should not remove a newer action when the running one finishes after a clear', async () => {
+			let release!: () => void;
+			const processed: string[] = [];
+			const queue = init({
+				hooksRegistry: {
+					SLOW: () => new Promise<void>((r) => { release = r; }),
+					OK: async (p: any) => { processed.push(p.name); },
+				},
+				persistence: createMockPersistence(),
+			});
+
+			await queue.enqueue({type: 'SLOW', payload: {}});
+			await tick(); // SLOW is now running
+			await queue.clearQueue();
+			await queue.enqueue({type: 'OK', payload: {name: 'new'}});
+
+			release();
+			await tick();
+			await queue.listen();
+
+			expect(processed).toEqual(['new']);
+			expect(queue.size).toBe(0);
+		});
+
+		it('should not dead-letter an action that fails after a clear', async () => {
+			let fail!: (e: Error) => void;
+			const onDeadLetter = jest.fn();
+			const queue = init({
+				hooksRegistry: {SLOW: () => new Promise<void>((_, rej) => { fail = rej; })},
+				persistence: createMockPersistence(),
+				errorProcessor: () => false,
+				onDeadLetter,
+			});
+
+			await queue.enqueue({type: 'SLOW', payload: {}});
+			await tick();
+			await queue.clearQueue();
+
+			fail(new Error('refused'));
+			await tick();
+
+			expect(queue.dlQueueSize).toBe(0);
+			expect(onDeadLetter).not.toHaveBeenCalled();
+		});
+	});
 });
